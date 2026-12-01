@@ -91,7 +91,15 @@ function excerptGroup(sources, size) {
   }
   if (anchor === undefined) return undefined
   const ordered = [...neighbours[anchor]].sort((left, right) => right.ratio - left.ratio)
-  return [anchor, ...ordered.map(neighbour => neighbour.index)].slice(0, size)
+  const distinct = new Set([keys[anchor]])
+  const group = [anchor]
+  for (const { index } of ordered) {
+    if (distinct.has(keys[index])) continue
+    distinct.add(keys[index])
+    group.push(index)
+    if (group.length >= size) break
+  }
+  return group
 }
 
 /**
@@ -196,17 +204,22 @@ export function normalizeBody(raw, kind) {
  * @returns the page outcome; failures carry a short reason.
  */
 async function fetchOne(ctx, source, options, signal, deadline) {
+  if (signal?.aborted) return { ok: false, reason: '核查被取消' }
   const remaining = deadline - Date.now()
   if (remaining < 300) return { ok: false, reason: '超出本次核查时间预算' }
   const timeoutMs = Math.min(options.fetchTimeoutMs, remaining)
-  let pageSignal = signal
+  const timeout = new AbortController()
+  const pageSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal
+  let onAbort
+  const aborted = new Promise(resolve => {
+    onAbort = () => resolve(undefined)
+    pageSignal.addEventListener('abort', onAbort, { once: true })
+  })
+  const timer = setTimeout(() => timeout.abort(), timeoutMs)
+  const abortOutcome = () => ({ ok: false, reason: signal?.aborted ? '核查被取消' : '抓取超时' })
   try {
-    pageSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-  } catch {
-    pageSignal = signal
-  }
-  try {
-    const result = await ctx.web.fetch({ url: source.url }, pageSignal)
+    const result = await Promise.race([ctx.web.fetch({ url: source.url }, pageSignal), aborted])
+    if (pageSignal.aborted) return abortOutcome()
     const status = typeof result?.statusCode === 'number' ? result.statusCode : 0
     if (status < 200 || status >= 300) return { ok: false, reason: `HTTP ${status}` }
     const body = result?.body ?? {}
@@ -216,7 +229,10 @@ async function fetchOne(ctx, source, options, signal, deadline) {
     if (text.length < 80) return { ok: false, reason: '页面没有可用正文' }
     return { ok: true, text: text.slice(0, TEXT_SLICE), links: looksMarkup ? extractLinks(content, source.url) : [] }
   } catch {
-    return { ok: false, reason: signal.aborted ? '核查被取消' : '抓取失败' }
+    return pageSignal.aborted ? abortOutcome() : { ok: false, reason: '抓取失败' }
+  } finally {
+    clearTimeout(timer)
+    pageSignal.removeEventListener('abort', onAbort)
   }
 }
 

@@ -1,8 +1,8 @@
 {
   "name": "dsh-web-credibility",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "DSH plugin: label how the sources behind a web search relate to each other, and flag pages that cross-corroborate without any identifiable first-hand source.",
+  "description": "DSH plugin: flag likely shared origins in web search results and highlight candidate primary documents.",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -15,6 +15,9 @@
     "url": "git+https://github.com/TUOGUO-RINSHIO/dsh-web-credibility.git"
   },
   "type": "module",
+  "scripts": {
+    "test": "node --test test/core.test.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",

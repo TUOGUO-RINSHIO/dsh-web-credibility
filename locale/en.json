@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Web source credibility",
-    "description": "Labels how the pages behind a web search relate to each other. After every web search it fetches up to five of the returned pages, groups the ones whose wording overlaps, and appends a rating to the search result: likely first-hand, cross-corroborating but with no first-hand source identified, or a lone unconfirmed page. It also adds the web_source_audit tool for auditing a list of URLs on request. Costs up to five extra page fetches and a few seconds per search. It compares text only, so it cannot verify facts and judges a page by its search summary when the fetch fails. The appended verdict block is written in Simplified Chinese."
+    "title": "Web source evidence",
+    "description": "Flags reports with potentially shared origins in web search results. Shows the sample coverage and links to candidate primary documents. It also adds the web_source_audit tool for auditing a list of URLs. Fetches up to five pages by default and reports in Simplified Chinese."
   }
 }

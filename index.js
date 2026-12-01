@@ -8,7 +8,7 @@
  */
 
 import { AUDIT_HEADING } from './src/core.js'
-import { auditSources, pickSources, reportValue } from './src/audit.js'
+import { auditSources, reportValue } from './src/audit.js'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'web-credibility'
@@ -20,7 +20,7 @@ export const inject = ['tools', 'web', 'systemPrompt']
 const TOOL_NAME = 'web_source_audit'
 
 /** Prefix that marks the appended block in tool output. */
-const MARKER = '【信度核查'
+const MARKER = '【信源证据'
 
 /** Settings applied when the patch row omits a field. */
 const DEFAULTS = {
@@ -197,9 +197,7 @@ export function apply(ctx, config) {
         if (Object.hasOwn(decision, 'value') || Object.hasOwn(decision, 'content')) return decision
         const value = result.value
         if (!isRecord(value) || !Array.isArray(value.sources)) return decision
-        const picked = pickSources(value.sources, options.maxSources)
-        if (picked.length < 2) return decision
-        const audited = await auditSources(ctx, picked, options, exec.signal, { available: value.sources.length })
+        const audited = await auditSources(ctx, value.sources, options, exec.signal)
         if (audited === undefined) return decision
         return { kind: 'accept', value: withBlock(value, audited.markdown) }
       } catch (error) {
@@ -211,7 +209,7 @@ export function apply(ctx, config) {
 
   ctx.tools.register({
     name: TOOL_NAME,
-    description: 'Check how independent web sources relate to each other: whether their text corroborates, and whether any of them is a first-hand source rather than a place that republishes one. Returns a credibility rating with per-source labels.',
+    description: 'Identify likely shared wording across reports and links to candidate primary documents. Returns the strength of the source trail, its gaps, and the documents worth checking.',
     parameters: PARAMETERS,
     output: {
       schema: OUTPUT_SCHEMA,
@@ -240,7 +238,7 @@ export function apply(ctx, config) {
     text: ({ scope, toolSet }) => {
       const toolVisible = ctx.tools.get(TOOL_NAME, scope, toolSet) !== undefined
       if (!toolVisible && !options.autoCheck) return ''
-      return `Web results may carry a ${MARKER}…】 block: how well independent sites corroborate the same content, and whether any of them looks first-hand. When you use those sources, pass the rating on to the user and name a republished or unconfirmed source as such instead of presenting it as the origin.`
+      return `Web results may carry a ${MARKER}…】 block. Treat overlapping reports as potentially derived from the same claim. Discuss the precise source trail and what is still unverified. Before a consequential conclusion, read the cited document and compare the specific claim with independent evidence.`
     },
   })
 }

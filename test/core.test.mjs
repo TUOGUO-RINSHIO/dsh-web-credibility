@@ -3,6 +3,7 @@
  * no network. Run with `node test/core.test.mjs`.
  */
 import assert from 'node:assert/strict'
+import { apply } from '../index.js'
 import {
   auditEntries,
   renderReport,
@@ -15,7 +16,7 @@ import {
   isPrimaryHost,
   isDerivativeHost,
 } from '../src/core.js'
-import { pickSources, reportValue } from '../src/audit.js'
+import { auditSources, pickSources, reportValue } from '../src/audit.js'
 
 const S1 = '国务院常务会议今日审议通过关于加快城市地下管网更新改造的实施意见，要求各地在三年内完成老旧供水、排水、燃气管道改造，并建立管网数字化台账，明确管网普查、隐患排查和应急处置的责任主体，同时安排中央预算内投资予以支持。'
 const S2 = '会议还提出要健全管网建设运维的长效机制，推动地方政府把管网改造列入年度重点任务清单，按季度报送进展，对进展缓慢的地区开展专项督导，并将考核结果与来年资金安排挂钩。'
@@ -50,6 +51,10 @@ assert.equal(isDerivativeHost('bj.news.sohu.com'), true)
 assert.equal(isDerivativeHost('example.com', ['example.com']), true)
 assert.equal(extractLinks('<a href="/a">x</a><a href="https://b.example/y#z">y</a>', 'https://a.example/x').length, 2)
 assert.equal(extractLinks('<a href="/a">x</a>', 'https://a.example/x')[0], 'https://a.example/a')
+assert.deepEqual(extractLinks(
+  '<footer><a href="https://gov.cn/not-a-citation">Footer</a></footer><p><a href="https://gov.cn/report?a=1&amp;b=2">Text</a></p>',
+  'https://a.example/x',
+), ['https://gov.cn/report?a=1&b=2'])
 assert.equal(htmlToText('<style>p{}</style><p>你好&nbsp;世界</p><script>x</script>'), '你好 世界')
 assert.ok(textTokens(BASE).size > 150, `tokens ${textTokens(BASE).size}`)
 assert.ok(BASE.length >= 600, `chars ${BASE.length}`)
@@ -87,22 +92,29 @@ const caseA = auditEntries([
   page('www.toutiao.com', REWRITE),
 ], options)
 assert.equal(caseA.verdict, 'corroborated-no-origin', `A verdict ${caseA.verdict}`)
-assert.equal(caseA.grade, 'medium')
+assert.equal(caseA.grade, 'low')
 assert.ok(caseA.pages.every(p => p.role === 'corroborating'), JSON.stringify(caseA.pages.map(p => p.role)))
 assert.ok(caseA.pages.every(p => p.comparable === true))
-assert.ok(renderReport(caseA).includes('没有可识别的首发信源'))
+assert.ok(renderReport(caseA).includes('可能来自同一条消息'))
 console.log('A ok:', renderReport(caseA).split('\n')[1])
 
 // --- B. corroborated with a first-hand source --------------------------
+const original = page('www.gov.cn', BASE)
 const caseB = auditEntries([
-  page('news.sohu.com', BASE),
-  page('www.gov.cn', BASE),
+  page('news.sohu.com', BASE, { links: [original.url + '?utm_source=example'] }),
+  original,
   page('tech.163.com', REWRITE),
 ], options)
 assert.equal(caseB.verdict, 'corroborated-with-origin', `B verdict ${caseB.verdict}`)
 assert.equal(caseB.grade, 'high')
 assert.equal(caseB.pages.find(p => p.host === 'gov.cn').role, 'origin')
-assert.ok(caseB.pages.filter(p => p.host !== 'gov.cn').every(p => p.role === 'corroborating'))
+assert.equal(caseB.pages.find(p => p.host === 'news.sohu.com').role, 'traceable')
+assert.equal(auditEntries([original], options).grade, 'medium')
+assert.equal(auditEntries([
+  original,
+  page('news.sohu.com', BASE, { links: [original.url] }),
+  page('other.example', [...BASE].reverse().join('')),
+], options).grade, 'medium')
 console.log('B ok:', renderReport(caseB).split('\n')[1])
 
 // --- C. upstream citation identifies the origin ------------------------
@@ -113,18 +125,21 @@ const caseC = auditEntries([
   page('www.163.com', REWRITE),
 ], options)
 assert.equal(caseC.verdict, 'corroborated-with-origin', `C verdict ${caseC.verdict}`)
+assert.equal(caseC.grade, 'medium')
 assert.equal(caseC.pages.find(p => p.host === 'news.qq.com').role, 'traceable', JSON.stringify(caseC.pages))
 assert.ok(renderReport(caseC).includes('stats.gov.cn'))
+assert.ok(renderReport(caseC).includes('https://stats.gov.cn/sj/zxfb/202501/t1.html'))
 console.log('C ok:', renderReport(caseC).split('\n')[1])
 
-// --- C2. earliest publication marks a likely origin --------------------
+// --- C2. a search date is a lead and does not change the rating ---------
 const caseC2 = auditEntries([
   page('a.example', BASE, { publishedAt: '2025-01-02T00:00:00Z' }),
   page('b.example', REWRITE, { publishedAt: '2025-01-06T00:00:00Z' }),
   page('c.example', REWRITE, { publishedAt: '2025-01-09T00:00:00Z' }),
 ], options)
-assert.equal(caseC2.verdict, 'corroborated-with-origin', `C2 verdict ${caseC2.verdict}`)
-assert.equal(caseC2.pages.find(p => p.host === 'a.example').role, 'origin', JSON.stringify(caseC2.pages.map(p => [p.host, p.role, p.score])))
+assert.equal(caseC2.verdict, 'corroborated-no-origin')
+assert.equal(caseC2.grade, 'low')
+assert.ok(caseC2.pages.find(p => p.host === 'a.example').reasons.some(reason => reason.includes('日期较早')))
 console.log('C2 ok:', renderReport(caseC2).split('\n')[1])
 
 // --- D. isolated single source ----------------------------------------
@@ -144,7 +159,7 @@ const caseE = auditEntries([
 assert.equal(caseE.verdict, 'uncorroborated', `E verdict ${caseE.verdict}`)
 assert.equal(caseE.fetched, 2)
 assert.equal(caseE.pages.filter(p => p.comparable).length, 2)
-assert.ok(renderReport(caseE).includes('未形成交叉印证'))
+assert.ok(renderReport(caseE).includes('未建立明确关系'))
 console.log('E ok:', renderReport(caseE).split('\n')[1])
 
 // --- F. nothing fetched: no comparison is claimed ----------------------
@@ -155,8 +170,8 @@ const caseF = auditEntries([
 assert.equal(caseF.fetched, 0)
 assert.equal(caseF.verdict, 'uncorroborated')
 const blockF = renderReport(caseF)
-assert.ok(blockF.includes('无法比对是否互为转载'), blockF)
-assert.ok(blockF.includes('仅依据搜索摘要'))
+assert.ok(blockF.includes('无法判断这些页面是否同源'), blockF)
+assert.ok(blockF.includes('仅有检索摘要'))
 console.log('F ok:', blockF.split('\n')[1])
 
 // --- G. same site twice does not count as corroboration ----------------
@@ -175,7 +190,7 @@ const caseG2 = auditEntries([
 ], options)
 assert.equal(caseG2.verdict, 'single-source', `G2 verdict ${caseG2.verdict}`)
 assert.equal(caseG2.sites.length, 1)
-assert.ok(renderReport(caseG2).includes('同一站点的多篇内容不构成多源交叉印证'))
+assert.ok(renderReport(caseG2).includes('样本来自同一站点'))
 console.log('G2 ok:', renderReport(caseG2).split('\n')[1])
 
 // --- H. self-declared repost is reported as such ----------------------
@@ -183,7 +198,7 @@ const caseH = auditEntries([
   page('a.example', `${BASE}（本文转载自某某日报）`),
   page('b.example', BASE),
 ], options)
-assert.ok(caseH.pages.find(p => p.host === 'a.example').reasons.includes('正文自述转载或引用他处'))
+assert.ok(caseH.pages.find(p => p.host === 'a.example').reasons.includes('正文注明转载或引用他处'))
 assert.ok(!renderReport(caseH).includes('via '), 'generic via must not be a signal')
 console.log('H ok:', renderReport(caseH).split('\n')[2])
 
@@ -204,6 +219,61 @@ const caseJ = auditEntries([
 assert.equal(caseJ.verdict, 'corroborated-with-origin', `J verdict ${caseJ.verdict}`)
 assert.equal(caseJ.pages.find(p => p.host === 'a.example').role, 'traceable', JSON.stringify(caseJ.pages))
 console.log('J ok:', renderReport(caseJ).split('\n')[1])
+
+const firstStory = Array.from({ length: 180 }, (_, i) => 'firstevent' + i).join(' ')
+const secondStory = Array.from({ length: 180 }, (_, i) => 'secondevent' + i).join(' ')
+const connected = auditEntries([
+  page('north.example', firstStory),
+  page('digest.example', firstStory + ' ' + secondStory),
+  page('south.example', secondStory),
+], options)
+assert.equal(connected.groups.length, 2)
+assert.ok(connected.groups.every(group => group.sites.length < 3))
+
+const doi = 'https://doi.org/10.1234/shared-paper'
+const sharedLink = auditEntries([
+  page('one.example', BASE, { links: [doi] }),
+  page('two.example', BASE, { links: [doi] }),
+], options)
+assert.equal(sharedLink.grade, 'medium')
+assert.deepEqual(sharedLink.groups[0].citations, [doi])
+assert.ok(renderReport(sharedLink).includes(doi))
+
+let slowFetchSignal
+const bounded = await auditSources({ web: {
+  fetch({ url }, signal) {
+    if (url.includes('fast.example')) return Promise.resolve({ statusCode: 200, body: { kind: 'text', content: BASE } })
+    slowFetchSignal = signal
+    // This provider never observes cancellation or resolves the request.
+    return new Promise(() => {})
+  },
+} }, [{ url: 'https://fast.example/doc' }, { url: 'https://slow.example/doc' }],
+{ ...options, maxSources: 2, fetchTimeoutMs: 20, budgetMs: 1000 }, new AbortController().signal)
+assert.equal(bounded.report.fetched, 1)
+assert.equal(slowFetchSignal.aborted, true)
+assert.match(bounded.markdown, /抓取超时/)
+
+let postExecute
+let auditTool
+apply({
+  on(event, handler) {
+    assert.equal(event, 'tools/post-execute')
+    postExecute = handler
+  },
+  tools: { register(tool) { auditTool = tool } },
+  systemPrompt: { section() {}, getSectionOrder() { return 0 } },
+  web: { async fetch() { return { statusCode: 200, body: { kind: 'text', content: BASE } } } },
+}, {})
+const exec = { name: 'web_search', signal: new AbortController().signal }
+const search = { isError: false, value: { content: '搜索结果', sources: [{ url: original.url }], extra: 42 } }
+const annotated = await postExecute(exec, search, async () => ({ kind: 'accept' }))
+assert.match(annotated.value.content, /^搜索结果[\s\S]+【信源证据/)
+assert.equal(annotated.value.extra, 42)
+const veto = { kind: 'reject' }
+assert.equal(await postExecute(exec, search, async () => veto), veto)
+const manual = await auditTool.execute({ urls: [original.url] }, exec)
+assert.equal(manual.grade, 'medium')
+assert.match(manual.report, /待回查的材料/)
 
 // --- value shape -------------------------------------------------------
 const value = reportValue(caseA, renderReport(caseA))

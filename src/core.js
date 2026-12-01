@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Pure text analysis behind the web credibility check: source typing, similarity
  * clustering, first-hand-source evidence, and the verdict. Everything here is a
  * pure function over plain data (no Cordis service, no network, no timers), so
@@ -215,6 +215,11 @@ function decodeEntities(text) {
 
 /** Elements whose content never reaches the extracted text. */
 const OPAQUE_ELEMENTS = /<(script|style|noscript|template|svg|iframe|canvas)\b[^>]*>[\s\S]*?<\/\1>/giu
+const PAGE_CHROME = /<(nav|aside|footer)\b[^>]*>[\s\S]*?<\/\1\s*>/giu
+
+function documentMarkup(html) {
+  return html.replace(OPAQUE_ELEMENTS, ' ').replace(PAGE_CHROME, ' ').replace(/<!--[\s\S]*?-->/gu, ' ')
+}
 
 /**
  * Flatten an HTML document to readable text.
@@ -223,10 +228,7 @@ const OPAQUE_ELEMENTS = /<(script|style|noscript|template|svg|iframe|canvas)\b[^
  */
 export function htmlToText(html) {
   return decodeEntities(
-    html
-      .replace(OPAQUE_ELEMENTS, ' ')
-      .replace(/<!--[\s\S]*?-->/gu, ' ')
-      .replace(/<[^>]*>/gu, ' '),
+    documentMarkup(html).replace(/<[^>]*>/gu, ' '),
   )
     .replace(/\s+/gu, ' ')
     .trim()
@@ -244,8 +246,8 @@ const HREF = /<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/giu
 export function extractLinks(html, baseUrl) {
   const links = []
   const seen = new Set()
-  for (const match of html.matchAll(HREF)) {
-    const raw = (match[1] ?? match[2] ?? match[3] ?? '').trim()
+  for (const match of documentMarkup(html).matchAll(HREF)) {
+    const raw = decodeEntities(match[1] ?? match[2] ?? match[3] ?? '').trim()
     if (raw === '' || raw.startsWith('#') || /^(?:javascript|mailto|tel|data):/iu.test(raw)) continue
     let absolute
     try {
@@ -253,7 +255,7 @@ export function extractLinks(html, baseUrl) {
     } catch {
       continue
     }
-    if (absolute.protocol !== 'http:' && absolute.protocol !== 'https:') continue
+    if ((absolute.protocol !== 'http:' && absolute.protocol !== 'https:') || absolute.username || absolute.password) continue
     absolute.hash = ''
     const href = absolute.href
     if (seen.has(href)) continue
@@ -297,335 +299,208 @@ export function overlapRatio(left, right, minTokens = MIN_TOKENS) {
   return shared / small.size
 }
 
-/**
- * Best upstream reference a page makes to a first-hand document.
- * @param links - absolute links of the page.
- * @param peerHosts - hosts of the audited sources.
- * @param boilerplate - link hosts shared by every audited page, which are page
- *   chrome rather than citations.
- * @returns the cited first-hand host, or undefined.
- */
-function upstreamEvidence(links, peerHosts, boilerplate) {
-  for (const link of links) {
-    const host = hostOf(link)
-    if (host === '' || peerHosts.has(host)) continue
-    if (boilerplate.has(host) || matchesSuffix(host, BOILERPLATE_HOSTS)) continue
-    if (isPrimaryHost(host)) return host
+const GENERIC_PATH = /^\/(?:index\.(?:html?|php)|(?:[^/]+\/)?(?:about|contact|privacy|terms|help|home)\/?)?$/iu
+const TRACKING_PARAMETERS = /^(?:utm_.+|fbclid|gclid)$/iu
+
+function documentUrl(raw) {
+  let url
+  try {
+    url = new URL(raw)
+  } catch {
+    return undefined
   }
-  return undefined
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return undefined
+  const host = hostOf(url.href)
+  if (!isPrimaryHost(host) || matchesSuffix(host, BOILERPLATE_HOSTS) || GENERIC_PATH.test(url.pathname)) return undefined
+  if (host === 'doi.org' && !/^\/10\.\d{4,9}\/\S+$/u.test(url.pathname)) return undefined
+  if (host === 'arxiv.org' && !/^\/(?:abs|pdf)\/\S+$/u.test(url.pathname)) return undefined
+  url.hostname = host
+  url.hash = ''
+  for (const name of [...url.searchParams.keys()]) {
+    if (TRACKING_PARAMETERS.test(name)) url.searchParams.delete(name)
+  }
+  return url.href
 }
 
-/**
- * Link hosts that every audited page carries. A host cited by all of them is
- * site chrome (a filing record, a licence, a shared sidebar), not a citation.
- * Needs at least two pages that actually link out to mean anything.
- * @param entries - normalised source entries.
- * @returns the shared link hosts.
- */
-function sharedLinkHosts(entries) {
-  const linking = entries.filter(entry => Array.isArray(entry.links) && entry.links.length > 0)
-  if (linking.length < 2) return new Set()
-  let shared
-  for (const entry of linking) {
-    const hosts = new Set(entry.links.map(link => hostOf(link)).filter(host => host !== ''))
-    if (shared === undefined) {
-      shared = hosts
-      continue
-    }
-    for (const host of shared) if (!hosts.has(host)) shared.delete(host)
-    if (shared.size === 0) return shared
-  }
-  return shared ?? new Set()
+function isComparable(entry) {
+  return entry.fetched === true && typeof entry.text === 'string'
+    && entry.text.length >= MIN_TEXT_CHARS && entry.tokens.size >= MIN_TOKENS
 }
 
-/**
- * Evidence score and human-readable reasons for one page.
- * @param entry - a normalised source entry.
- * @param peerHosts - hosts of every audited source.
- * @param options - resolved plugin options.
- * @param boilerplate - link hosts shared by every audited page.
- * @returns the score, its reasons, and any cited first-hand host.
- */
-function scorePage(entry, peerHosts, options, boilerplate) {
+function scorePage(entry, derivativeHosts) {
   const reasons = []
   let score = 0
-  const upstream = upstreamEvidence(entry.links, peerHosts, boilerplate)
-  if (isPrimaryHost(entry.host)) {
+  const comparable = isComparable(entry)
+  const derivative = isDerivativeHost(entry.host, derivativeHosts)
+  const repost = entry.fetched === true && SELF_REPORTED_REPUBLISH.test(entry.text)
+  const document = documentUrl(entry.url)
+  const candidate = comparable && !repost && !derivative ? document : undefined
+  const citations = entry.fetched === true
+    ? [...new Set((entry.links ?? []).map(documentUrl).filter(url => url !== undefined && url !== document))]
+    : []
+  if (candidate) {
     score += 3
-    reasons.push('机构或一手域名')
+    reasons.push('机构原文候选')
+  } else if (isPrimaryHost(entry.host)) {
+    reasons.push('机构域名')
   }
-  if (isDerivativeHost(entry.host, options.derivativeHosts)) {
+  if (derivative) {
     score -= 2
-    reasons.push('聚合或转载平台')
+    reasons.push('发布平台常见聚合或转载')
   }
-  if (upstream !== undefined) reasons.push(`引用一手来源 ${upstream}`)
-  if (SELF_REPORTED_REPUBLISH.test(entry.text)) {
+  if (repost) {
     score -= 2
-    reasons.push('正文自述转载或引用他处')
+    reasons.push('正文注明转载或引用他处')
   }
-  return { score, reasons, upstream }
+  if (citations.length) reasons.push('发现可回查的具体文献链接')
+  return {
+    url: entry.url, host: entry.host, site: siteKey(entry.host),
+    fetched: entry.fetched === true, comparable, failure: entry.failure,
+    publishedAt: entry.publishedAt, candidate, citations, score, reasons,
+  }
 }
 
-/**
- * Whether a fetched page carries enough text to compare with another page. A
- * page that could not be fetched only has its search summary, which is far too
- * short to prove anything about copying.
- * @param entry - a normalised source entry.
- * @returns true when the page may take part in similarity clustering.
- */
-function isComparable(entry) {
-  return entry.fetched === true
-    && typeof entry.text === 'string'
-    && entry.text.length >= MIN_TEXT_CHARS
-    && entry.tokens.size >= MIN_TOKENS
+function pairKey(left, right) {
+  return left < right ? left + ':' + right : right + ':' + left
 }
 
-/**
- * Union-find over the similarity matrix.
- * @param entries - normalised source entries.
- * @param threshold - similarity at which two pages join one group.
- * @returns member indexes per group, best-known pairwise ratio per group.
- */
-function clusterEntries(entries, threshold) {
-  const parent = entries.map((_, index) => index)
-  const find = (index) => {
-    let root = index
-    while (parent[root] !== root) root = parent[root]
-    let cursor = index
-    while (parent[cursor] !== cursor) {
-      const next = parent[cursor]
-      parent[cursor] = root
-      cursor = next
-    }
-    return root
-  }
+// Merge the strongest matches first. Every pair across a merge must pass the threshold.
+function clusterEntries(entries, pages, threshold) {
+  const membership = entries.map((_, index) => [index])
   const ratios = new Map()
+  const matches = []
   for (let left = 0; left < entries.length; left++) {
-    if (!isComparable(entries[left])) continue
+    if (!pages[left].comparable) continue
     for (let right = left + 1; right < entries.length; right++) {
-      if (!isComparable(entries[right])) continue
+      if (!pages[right].comparable) continue
       const ratio = overlapRatio(entries[left].tokens, entries[right].tokens)
-      if (ratio <= 0) continue
-      ratios.set(`${left}:${right}`, ratio)
-      if (ratio < threshold) continue
-      const leftRoot = find(left)
-      const rightRoot = find(right)
-      if (leftRoot !== rightRoot) parent[rightRoot] = leftRoot
+      ratios.set(pairKey(left, right), ratio)
+      if (ratio >= threshold) matches.push({ left, right, ratio })
     }
   }
-  const groups = new Map()
-  for (let index = 0; index < entries.length; index++) {
-    const root = find(index)
-    const members = groups.get(root)
-    if (members === undefined) groups.set(root, [index])
-    else members.push(index)
+  matches.sort((a, b) => b.ratio - a.ratio)
+  for (const { left, right } of matches) {
+    const first = membership[left]
+    const second = membership[right]
+    if (first === second || !first.every(a => second.every(b => (ratios.get(pairKey(a, b)) ?? 0) >= threshold))) continue
+    const combined = [...first, ...second].sort((a, b) => a - b)
+    for (const index of combined) membership[index] = combined
   }
-  return { groups: [...groups.values()], ratios }
+  return { groups: [...new Set(membership)], ratios }
 }
 
-/** Latest ratio between any two members of one group. */
 function groupRatio(members, ratios) {
-  let best = 0
-  for (const left of members) {
-    for (const right of members) {
-      if (left >= right) continue
-      const ratio = ratios.get(`${left}:${right}`)
-      if (ratio !== undefined && ratio > best) best = ratio
+  let weakest = 1
+  for (let i = 0; i < members.length; i++) {
+    for (let j = i + 1; j < members.length; j++) {
+      weakest = Math.min(weakest, ratios.get(pairKey(members[i], members[j])) ?? 0)
     }
   }
-  return best
+  return members.length > 1 ? weakest : 0
 }
 
-/**
- * Decide whether a group has a first-hand source and who it is.
- * @param pages - scored pages of one group.
- * @returns the chosen origin, or undefined.
- */
-function pickOrigin(pages) {
-  let best
-  for (const page of pages) {
-    if (page.score < 2) continue
-    if (best === undefined || page.score > best.score) best = page
-  }
-  return best
-}
-
-/**
- * Audit a set of pages that were already turned into entries.
- * @param entries - `{ url, host, title, publishedAt, text, tokens, fetched, failure, links }`.
- * @param options - `{ similarityThreshold, derivativeHosts }` plus ignored extras.
- * @returns the report consumed by {@link renderReport}.
- */
 export function auditEntries(entries, options = {}) {
   const threshold = typeof options.similarityThreshold === 'number' ? options.similarityThreshold : 0.45
   const derivativeHosts = Array.isArray(options.derivativeHosts) ? options.derivativeHosts : []
-  const peerHosts = new Set(entries.map(entry => entry.host).filter(host => host !== ''))
-  const peerSites = new Set(entries.map(entry => siteKey(entry.host)).filter(site => site !== ''))
-  const boilerplate = sharedLinkHosts(entries)
-  const resolved = { derivativeHosts }
-  const scored = entries.map((entry) => {
-    const evidence = scorePage(entry, peerHosts, resolved, boilerplate)
-    return {
-      url: entry.url,
-      host: entry.host,
-      site: siteKey(entry.host),
-      title: entry.title,
-      publishedAt: entry.publishedAt,
-      fetched: entry.fetched === true,
-      comparable: isComparable(entry),
-      failure: entry.failure,
-      score: evidence.score,
-      reasons: evidence.reasons,
-      upstream: evidence.upstream,
-    }
-  })
-  const { groups, ratios } = clusterEntries(entries, threshold)
+  const pages = entries.map(entry => scorePage(entry, derivativeHosts))
+  const sites = [...new Set(pages.map(page => page.site).filter(Boolean))]
+  const { groups, ratios } = clusterEntries(entries, pages, threshold)
   const audited = groups.map((members) => {
-    const pages = members.map(index => scored[index])
-    const sites = [...new Set(pages.map(page => page.site).filter(site => site !== ''))]
-    const corroborated = sites.length >= 2
-    const dated = pages
-      .filter(page => typeof page.publishedAt === 'string' && page.publishedAt !== '')
-      .map(page => ({ page, time: Date.parse(page.publishedAt) }))
-      .filter(item => Number.isFinite(item.time))
-    if (corroborated && dated.length >= 2) {
-      const earliest = dated.reduce((best, item) => (item.time < best.time ? item : best))
-      const later = dated.some(item => item !== earliest && item.time - earliest.time >= 24 * 60 * 60 * 1000)
-      if (later) {
-        earliest.page.score += 2
-        earliest.page.reasons.push('发布时间明显早于同组其他来源')
-      }
+    const membersPages = members.map(index => pages[index])
+    const groupSites = [...new Set(membersPages.map(page => page.site).filter(Boolean))]
+    const corroborated = groupSites.length >= 2
+    const indexedDates = membersPages
+      .map(page => ({ page, timestamp: Date.parse(page.publishedAt) }))
+      .filter(entry => Number.isFinite(entry.timestamp))
+      .sort((a, b) => a.timestamp - b.timestamp)
+    if (corroborated && indexedDates.length >= 2 && indexedDates.at(-1).timestamp - indexedDates[0].timestamp >= 86400000) {
+      indexedDates[0].page.reasons.push('搜索结果标注的日期较早，可供追溯')
     }
-    const origin = corroborated ? pickOrigin(pages) : undefined
-    const upstreamHost = corroborated
-      ? pages.find(page => page.upstream !== undefined)?.upstream
-      : undefined
-    for (const page of pages) {
-      if (!corroborated) page.role = 'isolated'
-      else if (origin !== undefined && page === origin) page.role = 'origin'
-      else if (page.upstream !== undefined) page.role = 'traceable'
-      else page.role = 'corroborating'
+
+    const origin = membersPages.find(page => corroborated && page.candidate
+      && membersPages.some(peer => peer.site !== page.site && peer.citations.includes(page.candidate)))
+    const citations = [...new Set(membersPages.flatMap(page => page.citations))]
+    const candidates = [...new Set(membersPages.map(page => page.candidate).filter(Boolean))]
+    for (const page of membersPages) {
+      if (page === origin) page.role = 'origin'
+      else if (page.citations.length || page.candidate) page.role = 'traceable'
+      else page.role = corroborated ? 'corroborating' : 'isolated'
     }
     return {
-      sites,
-      pages,
-      corroborated,
-      ratio: groupRatio(members, ratios),
-      originUrl: origin?.url,
-      upstreamHost,
+      sites: groupSites, pages: membersPages, corroborated,
+      ratio: groupRatio(members, ratios), originUrl: origin?.candidate,
+      citations, candidates,
     }
   })
-  const corroboratedGroups = audited.filter(group => group.corroborated)
-  const anchoredGroups = corroboratedGroups.filter(group => group.originUrl !== undefined || group.upstreamHost !== undefined)
-  const fetched = scored.filter(page => page.fetched).length
-  let verdict
-  if (corroboratedGroups.length === 0) verdict = peerSites.size <= 1 ? 'single-source' : 'uncorroborated'
-  else if (anchoredGroups.length > 0) verdict = 'corroborated-with-origin'
-  else verdict = 'corroborated-no-origin'
-  let grade
-  if (verdict === 'corroborated-with-origin') grade = 'high'
-  else if (verdict === 'corroborated-no-origin') grade = 'medium'
-  else grade = 'low'
-  return {
-    verdict,
-    grade,
-    checked: scored.length,
-    fetched,
-    failed: scored.length - fetched,
-    sites: [...peerSites],
-    groups: audited,
-    pages: scored,
-  }
+  const overlapping = audited.filter(group => group.corroborated)
+  const traceable = audited.some(group => group.citations.length || group.candidates.length)
+  const anchoredOverlap = overlapping.some(group => group.citations.length || group.candidates.length)
+  const comparable = pages.filter(page => page.comparable).length
+  const fetched = pages.filter(page => page.fetched).length
+  const grade = audited.length === 1 && audited[0]?.originUrl && comparable === pages.length
+    ? 'high' : traceable ? 'medium' : 'low'
+  const verdict = overlapping.length > 0
+    ? anchoredOverlap ? 'corroborated-with-origin' : 'corroborated-no-origin'
+    : sites.length <= 1 ? 'single-source' : 'uncorroborated'
+  return { verdict, grade, checked: pages.length, fetched, failed: pages.length - fetched, comparable, sites, groups: audited, pages }
 }
 
-/** Per-grade label shown to the user. */
-const GRADE_LABELS = {
-  high: '较高（可回溯一手来源）',
-  medium: '中等（多源正文重合，但未识别到一手信源）',
-  low: '偏低（无法形成多源重合）',
-}
-
-/** Per-role label shown to the user. */
 const ROLE_LABELS = {
-  origin: '疑似首发',
-  traceable: '交叉印证·已指向一手来源',
-  corroborating: '交叉印证（未识别到一手来源）',
-  isolated: '未获印证',
+  origin: '组内文章指向这份原文候选',
+  traceable: '有可回查材料',
+  corroborating: '正文重合，可能同源',
+  isolated: '未建立来源关系',
 }
 
-/** Header used when the block rides on a web search result. */
-export const SEARCH_HEADING = '【信度核查 · 本段由插件自动生成，不属于网页内容】'
+export const SEARCH_HEADING = '【信源证据 · 插件生成】'
+export const AUDIT_HEADING = SEARCH_HEADING
 
-/** Header used when the block is the whole answer of `web_source_audit`. */
-export const AUDIT_HEADING = '【信度核查 · 本段由插件自动生成】'
-
-/**
- * Short address of one page: host plus path, so a line in the report can be
- * matched to the source list of the search card without pasting a long URL.
- * @param url - absolute page URL.
- * @returns at most 52 characters of `host/path`.
- */
 function shortAddress(url) {
   const text = String(url).replace(/^https?:\/\//u, '').replace(/[?#].*$/u, '')
-  return text.length <= 52 ? text : `${text.slice(0, 51)}…`
+  return text.length <= 52 ? text : text.slice(0, 51) + '…'
 }
 
-/**
- * Render a report as the markdown block appended to tool output.
- * @param report - the value {@link auditEntries} returned.
- * @param heading - first line; defaults to the web-search wording.
- * @returns the Chinese markdown block, headed by a marker the model can find.
- */
 export function renderReport(report, heading = SEARCH_HEADING) {
   const lines = [heading]
-  const checked = report.checked
-  const corroborated = report.groups.filter(group => group.corroborated)
-  const comparable = report.pages.filter(page => page.comparable === true).length
-  const bestPercent = Math.round(corroborated.reduce((best, group) => Math.max(best, group.ratio), 0) * 100)
-  const unanchored = corroborated.length - corroborated.filter(group => group.originUrl !== undefined || group.upstreamHost !== undefined).length
-  if (checked === 1) {
-    lines.push(`结论：仅 1 个来源（${report.sites.join('、')}），无法交叉印证；信度${GRADE_LABELS.low}。`)
-  } else if (comparable < 2) {
-    lines.push(comparable === 0
-      ? `结论：${checked} 个来源中没有任何一个页面能取到足量正文（抓取失败或正文过短），无法比对是否互为转载；信度${GRADE_LABELS.low}。`
-      : `结论：${checked} 个来源中只有 1 个取到足量正文，其余抓取失败或正文过短，无法比对是否互为转载；信度${GRADE_LABELS.low}。`)
+  const overlapping = report.groups.filter(group => group.corroborated)
+  if (report.grade === 'high') {
+    lines.push('来源证据较强。原文候选已纳入正文比对，组内有文章直接引用它。请核对原文是否支持你关心的说法。')
+  } else if (report.grade === 'medium') {
+    lines.push('来源可以追溯。已找到可回查的材料，具体说法仍需核对。评级仅覆盖当前所见材料。')
+  } else if (overlapping.length) {
+    lines.push('证据偏弱。多个站点的文字高度重合，可能来自同一条消息。目前没有可回查的原文。')
   } else if (report.verdict === 'single-source') {
-    lines.push(`结论：${checked} 个来源都来自 ${report.sites.join('、')}，同一站点的多篇内容不构成多源交叉印证；信度${GRADE_LABELS.low}。`)
-  } else if (report.verdict === 'uncorroborated') {
-    lines.push(`结论：${comparable} 个可比对的页面正文互不重合，未形成交叉印证；信度${GRADE_LABELS.low}。`)
-  } else if (report.verdict === 'corroborated-no-origin') {
-    lines.push(`结论：多个来源内容交叉印证（正文重合最高 ${bestPercent}%），但没有可识别的首发信源，疑似同源转载或转写；信度${GRADE_LABELS.medium}。`)
+    lines.push('证据不足。样本来自同一站点，仍需要其他证据。')
+  } else if (report.comparable < 2) {
+    lines.push('证据不足。取得的正文太少，无法判断这些页面是否同源。')
   } else {
-    const mixed = unanchored > 0 ? `；另有 ${unanchored} 个交叉印证组未找到一手来源` : ''
-    lines.push(`结论：多个来源内容交叉印证（正文重合最高 ${bestPercent}%），并出现可回溯的一手来源${mixed}；信度${GRADE_LABELS.high}。`)
+    lines.push('证据不足。可比对的页面之间未建立明确关系，且未找到可回查的原文。')
   }
+  lines.push('抽查 ' + report.checked + ' 篇，来自 ' + report.sites.length + ' 个站点，取得 ' + report.comparable + ' 篇可比对正文。独立采编来源数未核实。')
+
   for (const group of report.groups) {
+    const trail = group.originUrl ? '有组内引用的原文候选'
+      : group.citations.length || group.candidates.length ? '待回查原文' : '暂缺原文'
     const label = group.corroborated
-      ? `交叉印证组（${group.sites.length} 个站点，正文重合 ${Math.round(group.ratio * 100)}%）`
-      : '独立来源'
-    lines.push(`- ${label}`)
+      ? '可能同源报道（' + group.sites.length + ' 个站点，组内最低重合 ' + Math.round(group.ratio * 100) + '%）'
+      : '未归入跨站同源组'
+    lines.push('- ' + label + ' · ' + trail)
     for (const page of group.pages) {
-      const parts = [ROLE_LABELS[page.role] ?? page.role]
-      if (page.reasons.length > 0) parts.push(page.reasons.join('、'))
-      if (page.fetched !== true) parts.push(page.failure === undefined ? '仅依据搜索摘要' : `仅依据搜索摘要：${page.failure}`)
-      else if (page.comparable !== true) parts.push('正文过短，未参与比对')
-      lines.push(`  - ${shortAddress(page.url)} — ${parts.join('；')}`)
+      const parts = [ROLE_LABELS[page.role]]
+      if (page.reasons.length) parts.push(...page.reasons)
+      if (!page.fetched) parts.push(page.failure ? '仅有检索摘要：' + page.failure : '仅有检索摘要')
+      else if (!page.comparable) parts.push('正文不足以比对')
+      lines.push('  - ' + shortAddress(page.url) + ' · ' + parts.join(' · '))
     }
   }
-  const origins = report.pages.filter(page => page.role === 'origin')
-  const upstreams = [...new Set(report.pages.map(page => page.upstream).filter(host => host !== undefined))]
-  if (origins.length > 0) {
-    lines.push(`- 回溯建议：先核对 ${origins.map(page => page.url).join('、')}，再决定是否引用。`)
-  } else if (upstreams.length > 0) {
-    lines.push(`- 回溯建议：这些页面指向一手来源 ${upstreams.join('、')}，引用前先核对该来源本身。`)
-  } else {
-    lines.push('- 回溯建议：自行查找官方公告、论文、监管文件或当事人声明等一手材料后再引用。')
-  }
-  const available = typeof report.available === 'number' ? report.available : checked
-  const coverage = []
-  if (available > checked) coverage.push(`检索结果共 ${available} 条，本次抽查 ${checked} 条`)
-  if (report.failed > 0) coverage.push(`其中 ${report.failed} 条仅依据搜索摘要`)
-  if (coverage.length > 0) lines.push(`覆盖：${coverage.join('；')}。`)
-  lines.push('（机器文本比对，不等于事实核查；结论只用于提示来源可靠程度。）')
+
+  const origins = [...new Set(report.groups.map(g => g.originUrl).filter(Boolean))]
+  const otherDocuments = [...new Set(report.groups.flatMap(g => [...g.candidates, ...g.citations]))]
+    .filter(url => !origins.includes(url))
+  for (const url of origins.slice(0, 3)) lines.push('- 已参与文本比对的原文候选：' + url)
+  for (const url of otherDocuments.slice(0, 3)) lines.push('- 待回查的材料：' + url)
+  const available = typeof report.available === 'number' ? report.available : report.checked
+  if (available > report.checked) lines.push('检索共 ' + available + ' 条，本次抽查 ' + report.checked + ' 条。')
+  lines.push('本报告检查来源之间的关系。关键决策仍需核对原文及独立证据。')
   return lines.join('\n')
 }
