@@ -1,0 +1,10 @@
+- insert:
+    - id: web-credibility
+      name: 'dsh-web-credibility'
+      config:
+        autoCheck: true
+        maxSources: 5
+        fetchTimeoutMs: 5000
+        budgetMs: 8000
+        similarityThreshold: 0.45
+        derivativeHosts: []

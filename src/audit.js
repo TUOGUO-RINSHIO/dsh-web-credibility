@@ -1,0 +1,294 @@
+/**
+ * Network half of the credibility check: fetch each candidate page once through
+ * `ctx.web`, turn it into an analysis entry, and hand the entries to the pure
+ * engine. Every fetch is bounded by the caller's deadline and cancellation
+ * signal so a slow site can never hold a tool call open.
+ * @module web-credibility/audit
+ */
+
+import {
+  MIN_SNIPPET_TOKENS,
+  SNIPPET_GROUP_THRESHOLD,
+  auditEntries,
+  extractLinks,
+  hostOf,
+  htmlToText,
+  overlapRatio,
+  renderReport,
+  siteKey,
+  textTokens,
+} from './core.js'
+
+/** Largest body a single fetch may contribute to similarity, in characters. */
+const TEXT_SLICE = 6000
+
+/**
+ * Whether a source record is usable.
+ * @param source - candidate source from a search result.
+ * @returns true when it carries an http(s) URL.
+ */
+function usableSource(source) {
+  if (typeof source !== 'object' || source === null || Array.isArray(source)) return false
+  const { url } = source
+  if (typeof url !== 'string' || url.trim() === '') return false
+  try {
+    const { protocol } = new URL(url)
+    return protocol === 'http:' || protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Text a search result shows before any page is fetched: the title plus the
+ * summary, else the snippet. Titles matter here because reposts of one story
+ * usually share a near-identical headline even when each outlet rewrites its own
+ * lede, so the title is the stable signal that two results cover one event.
+ */
+function excerptOf(source) {
+  const title = typeof source.title === 'string' ? source.title : ''
+  const body = typeof source.summary === 'string' && source.summary !== ''
+    ? source.summary
+    : typeof source.snippet === 'string' ? source.snippet : ''
+  return `${title} ${body}`.trim()
+}
+
+/**
+ * The largest group of results from different publishers whose search excerpts
+ * overlap the most. Search engines usually rank first-hand pages above the pages
+ * that copy them, so the reposting cluster that answers "are these all the same
+ * story?" can sit below unrelated results; comparing excerpts costs nothing and
+ * keeps that cluster in the audit. Two hosts of one publisher never belong to the
+ * same group: they cannot show that independent sites agree.
+ * @param sources - usable sources in result order.
+ * @param size - how many group members to keep at most.
+ * @returns the group, when it has at least two members.
+ */
+function excerptGroup(sources, size) {
+  const keys = sources.map(source => siteKey(hostOf(source.url)))
+  const tokens = sources.map((source) => {
+    const excerpt = excerptOf(source)
+    return excerpt === '' ? undefined : textTokens(excerpt)
+  })
+  const neighbours = sources.map(() => [])
+  for (let left = 0; left < sources.length; left++) {
+    const leftTokens = tokens[left]
+    if (leftTokens === undefined || leftTokens.size < MIN_SNIPPET_TOKENS) continue
+    for (let right = left + 1; right < sources.length; right++) {
+      if (keys[left] === keys[right]) continue
+      const rightTokens = tokens[right]
+      if (rightTokens === undefined || rightTokens.size < MIN_SNIPPET_TOKENS) continue
+      const ratio = overlapRatio(leftTokens, rightTokens, MIN_SNIPPET_TOKENS)
+      if (ratio < SNIPPET_GROUP_THRESHOLD) continue
+      neighbours[left].push({ index: right, ratio })
+      neighbours[right].push({ index: left, ratio })
+    }
+  }
+  let anchor
+  for (let index = 0; index < sources.length; index++) {
+    if (neighbours[index].length === 0) continue
+    if (anchor === undefined || neighbours[index].length > neighbours[anchor].length) anchor = index
+  }
+  if (anchor === undefined) return undefined
+  const ordered = [...neighbours[anchor]].sort((left, right) => right.ratio - left.ratio)
+  return [anchor, ...ordered.map(neighbour => neighbour.index)].slice(0, size)
+}
+
+/**
+ * Choose the sources to audit: the excerpt group first, then one source per site
+ * in result order, so a single site cannot take the whole budget.
+ * @param sources - candidate sources.
+ * @param limit - maximum count.
+ * @returns the accepted sources; their order is the audit order.
+ */
+export function pickSources(sources, limit) {
+  if (!Array.isArray(sources)) return []
+  const usable = []
+  const seen = new Set()
+  for (const source of sources) {
+    if (!usableSource(source)) continue
+    const url = String(source.url).trim()
+    if (seen.has(url)) continue
+    seen.add(url)
+    usable.push(source)
+  }
+  const picked = []
+  const taken = new Set()
+  if (limit >= 2) {
+    const group = excerptGroup(usable, Math.min(limit, 3))
+    if (group !== undefined) {
+      for (const index of group) {
+        picked.push(usable[index])
+        taken.add(usable[index])
+      }
+    }
+  }
+  const sites = new Set(picked.map(source => siteKey(hostOf(source.url))))
+  const deferred = []
+  for (const source of usable) {
+    if (picked.length >= limit) break
+    if (taken.has(source)) continue
+    const site = siteKey(hostOf(source.url))
+    if (site !== '' && sites.has(site)) {
+      deferred.push(source)
+      continue
+    }
+    if (site !== '') sites.add(site)
+    picked.push(source)
+    taken.add(source)
+  }
+  for (const source of deferred) {
+    if (picked.length >= limit) break
+    picked.push(source)
+  }
+  return picked.slice(0, limit)
+}
+
+/** Field names under which a JSON-wrapped response tends to carry the document. */
+const WRAPPED_FIELDS = ['html', 'content', 'data', 'body', 'result']
+
+/** Whether a string looks like a markup document rather than plain text. */
+const MARKUP = /<\/(?:p|div|span|a|h1|h2|h3|li|td|article|body|html)>|<html[\s>]/iu
+
+/**
+ * A local HTTP provider returns exactly what the server sent, so some sites hand
+ * back markup inside a JSON string (an API or bot-check wrapper) or declare
+ * `text/plain` for a page. Unwrap those shapes before extracting text; without
+ * this, the "text" is escaped markup and page similarity is meaningless.
+ * @param raw - body content as the provider returned it.
+ * @param kind - the provider's content classification.
+ * @returns the document and whether it should be parsed as markup.
+ */
+export function normalizeBody(raw, kind) {
+  let content = raw
+  const trimmed = raw.trim()
+  if (trimmed.length > 1 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'string') content = parsed
+    } catch {
+      // Not a JSON string; keep the body as sent.
+    }
+  } else if (/^\{\s*"/u.test(trimmed)) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const record = parsed
+        const nested = WRAPPED_FIELDS
+          .map(field => record[field])
+          .find(candidate => typeof candidate === 'string' && MARKUP.test(candidate))
+        if (typeof nested === 'string') content = nested
+      }
+    } catch {
+      // Not JSON; keep the body as sent.
+    }
+  }
+  return { content, looksMarkup: kind === 'html' || MARKUP.test(content) }
+}
+
+/**
+ * Fetch one page under the shared deadline.
+ * @param ctx - context whose `web` service performs the fetch.
+ * @param source - the source to fetch.
+ * @param options - resolved plugin options.
+ * @param signal - the tool call's cancellation signal.
+ * @param deadline - wall-clock budget end, in epoch milliseconds.
+ * @returns the page outcome; failures carry a short reason.
+ */
+async function fetchOne(ctx, source, options, signal, deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining < 300) return { ok: false, reason: '超出本次核查时间预算' }
+  const timeoutMs = Math.min(options.fetchTimeoutMs, remaining)
+  let pageSignal = signal
+  try {
+    pageSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  } catch {
+    pageSignal = signal
+  }
+  try {
+    const result = await ctx.web.fetch({ url: source.url }, pageSignal)
+    const status = typeof result?.statusCode === 'number' ? result.statusCode : 0
+    if (status < 200 || status >= 300) return { ok: false, reason: `HTTP ${status}` }
+    const body = result?.body ?? {}
+    const raw = typeof body.content === 'string' ? body.content : ''
+    const { content, looksMarkup } = normalizeBody(raw, body.kind)
+    const text = looksMarkup ? htmlToText(content) : content.replace(/\s+/gu, ' ').trim()
+    if (text.length < 80) return { ok: false, reason: '页面没有可用正文' }
+    return { ok: true, text: text.slice(0, TEXT_SLICE), links: looksMarkup ? extractLinks(content, source.url) : [] }
+  } catch {
+    return { ok: false, reason: signal.aborted ? '核查被取消' : '抓取失败' }
+  }
+}
+
+/**
+ * Fetch every page concurrently and build the entries the engine expects.
+ * @param ctx - context whose `web` service performs the fetches.
+ * @param sources - the sources to analyse.
+ * @param options - resolved plugin options.
+ * @param signal - the tool call's cancellation signal.
+ * @returns one entry per source, in source order.
+ */
+async function buildEntries(ctx, sources, options, signal) {
+  const deadline = Date.now() + options.budgetMs
+  const pages = await Promise.all(sources.map(source => fetchOne(ctx, source, options, signal, deadline)))
+  return sources.map((source, index) => {
+    const page = pages[index]
+    const fallback = typeof source.summary === 'string' && source.summary !== ''
+      ? source.summary
+      : typeof source.snippet === 'string' ? source.snippet : ''
+    const text = page.ok ? page.text : fallback
+    return {
+      url: String(source.url).trim(),
+      host: hostOf(source.url),
+      title: typeof source.title === 'string' ? source.title : undefined,
+      publishedAt: typeof source.publishedAt === 'string' ? source.publishedAt : undefined,
+      text,
+      tokens: textTokens(text),
+      fetched: page.ok,
+      failure: page.ok ? undefined : page.reason,
+      links: page.ok && Array.isArray(page.links) ? page.links : [],
+    }
+  })
+}
+
+/**
+ * Run the full audit for one set of sources.
+ * @param ctx - context whose `web` service performs the fetches.
+ * @param sources - candidate sources, already limited by the caller.
+ * @param options - resolved plugin options.
+ * @param signal - the tool call's cancellation signal.
+ * @param view - `{ available, heading }`: how many results the caller had in
+ *   total, and the block's first line.
+ * @returns the report and its rendered block, or undefined for an empty set.
+ */
+export async function auditSources(ctx, sources, options, signal, view = {}) {
+  const picked = pickSources(sources, options.maxSources)
+  if (picked.length === 0) return undefined
+  const entries = await buildEntries(ctx, picked, options, signal)
+  const report = auditEntries(entries, options)
+  report.available = typeof view.available === 'number' ? view.available : sources.length
+  return { report, markdown: renderReport(report, view.heading) }
+}
+
+/**
+ * Project a report into the JSON value the `web_source_audit` tool returns.
+ * @param report - the engine report.
+ * @param markdown - the rendered block.
+ * @returns a lossless JSON value.
+ */
+export function reportValue(report, markdown) {
+  return {
+    verdict: report.verdict,
+    grade: report.grade,
+    checked: report.checked,
+    fetched: report.fetched,
+    report: markdown,
+    sources: report.pages.map(page => ({
+      url: page.url,
+      host: page.host,
+      role: page.role,
+      score: page.score,
+      ...page.failure === undefined ? {} : { failure: page.failure },
+    })),
+  }
+}
