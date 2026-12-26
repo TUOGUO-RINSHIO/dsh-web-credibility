@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Web source evidence",
-    "description": "Flags reports with potentially shared origins in web search results. Shows the sample coverage and links to candidate primary documents. It also adds the web_source_audit tool for auditing a list of URLs. Fetches up to five pages by default and reports in Simplified Chinese."
+    "description": "Flags potential shared origins and traces a specific claim to candidate passages, qualifiers, and evidence gaps. Does not automatically determine truth."
   }
 }

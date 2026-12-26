@@ -6,6 +6,8 @@
  * @module web-credibility/core
  */
 
+import { safeText } from './display.js'
+
 /** Host suffixes that usually republish or aggregate someone else's reporting. */
 export const DERIVATIVE_HOSTS = [
   'baidu.com',
@@ -218,7 +220,8 @@ const OPAQUE_ELEMENTS = /<(script|style|noscript|template|svg|iframe|canvas)\b[^
 const PAGE_CHROME = /<(nav|aside|footer)\b[^>]*>[\s\S]*?<\/\1\s*>/giu
 
 function documentMarkup(html) {
-  return html.replace(OPAQUE_ELEMENTS, ' ').replace(PAGE_CHROME, ' ').replace(/<!--[\s\S]*?-->/gu, ' ')
+  const cleaned = html.replace(OPAQUE_ELEMENTS, ' ').replace(PAGE_CHROME, ' ').replace(/<!--[\s\S]*?-->/gu, ' ')
+  return /<main\b[^>]*>([\s\S]*?)<\/main\s*>/iu.exec(cleaned)?.[1] ?? cleaned
 }
 
 /**
@@ -263,6 +266,20 @@ export function extractLinks(html, baseUrl) {
     links.push(href)
   }
   return links
+}
+
+/**
+ * A labelled in-body link can be worth opening even on an unfamiliar domain.
+ * The label is supplied by the page, not a verification of its destination.
+ */
+export function labelledLinks(html, baseUrl) {
+  const from = documentMarkup(html), out = new Set()
+  for (const m of from.matchAll(/<a\b([^>]{0,4096})>([\s\S]{0,800}?)<\/a\s*>/giu)) {
+    if (!/原始(?:数据|记录|报告)|研究原文|公告原文|原文链接|会议纪要|官方公告|全文报告|会议记录|\b(?:original (?:study|report|document)|full report|source data|meeting minutes|official statement|read the (?:paper|report))\b/iu.test(htmlToText(m[2]))) continue
+    for (const u of extractLinks(m[0], baseUrl)) out.add(u)
+    if (out.size >= 20) break
+  }
+  return [...out]
 }
 
 /**
@@ -360,12 +377,22 @@ function scorePage(entry, derivativeHosts) {
   }
 }
 
+// Shared topic vocabulary alone does not establish copied wording. Keep token
+// order as a second gate; mark a match only with several shared local phrases.
+function orderedPhrases(text) {
+  const tokens = text.toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{Script=Latin}\d]+/gu) ?? []
+  const phrases = new Set()
+  for (let i = 3; i < tokens.length; i++) phrases.add(tokens.slice(i-3,i+1).join(' '))
+  return phrases
+}
+
 function pairKey(left, right) {
   return left < right ? left + ':' + right : right + ':' + left
 }
 
 // Merge the strongest matches first. Every pair across a merge must pass the threshold.
 function clusterEntries(entries, pages, threshold) {
+  const phrases = entries.map((e,i) => pages[i].comparable ? orderedPhrases(e.text) : new Set())
   const membership = entries.map((_, index) => [index])
   const ratios = new Map()
   const matches = []
@@ -373,7 +400,9 @@ function clusterEntries(entries, pages, threshold) {
     if (!pages[left].comparable) continue
     for (let right = left + 1; right < entries.length; right++) {
       if (!pages[right].comparable) continue
-      const ratio = overlapRatio(entries[left].tokens, entries[right].tokens)
+      const lexical = overlapRatio(entries[left].tokens, entries[right].tokens)
+      const order = lexical >= threshold ? overlapRatio(phrases[left],phrases[right],12) : 0
+      const ratio = order >= 0.12 ? lexical : 0
       ratios.set(pairKey(left, right), ratio)
       if (ratio >= threshold) matches.push({ left, right, ratio })
     }
@@ -467,6 +496,8 @@ export function renderReport(report, heading = SEARCH_HEADING) {
     lines.push('来源证据较强。原文候选已纳入正文比对，组内有文章直接引用它。请核对原文是否支持你关心的说法。')
   } else if (report.grade === 'medium') {
     lines.push('来源可以追溯。已找到可回查的材料，具体说法仍需核对。评级仅覆盖当前所见材料。')
+  } else if (report.trails?.length) {
+    lines.push('证据偏弱。有跨站链接线索，但尚不能确认原始作者或主张真伪。')
   } else if (overlapping.length) {
     lines.push('证据偏弱。多个站点的文字高度重合，可能来自同一条消息。目前没有可回查的原文。')
   } else if (report.verdict === 'single-source') {
@@ -476,6 +507,7 @@ export function renderReport(report, heading = SEARCH_HEADING) {
   } else {
     lines.push('证据不足。可比对的页面之间未建立明确关系，且未找到可回查的原文。')
   }
+  lines.push('以上等级只评来源可追溯性，不评主张真伪。')
   lines.push('抽查 ' + report.checked + ' 篇，来自 ' + report.sites.length + ' 个站点，取得 ' + report.comparable + ' 篇可比对正文。独立采编来源数未核实。')
 
   for (const group of report.groups) {
@@ -490,15 +522,15 @@ export function renderReport(report, heading = SEARCH_HEADING) {
       if (page.reasons.length) parts.push(...page.reasons)
       if (!page.fetched) parts.push(page.failure ? '仅有检索摘要：' + page.failure : '仅有检索摘要')
       else if (!page.comparable) parts.push('正文不足以比对')
-      lines.push('  - ' + shortAddress(page.url) + ' · ' + parts.join(' · '))
+      lines.push('  - ' + safeText(shortAddress(page.url)) + ' · ' + parts.join(' · '))
     }
   }
 
   const origins = [...new Set(report.groups.map(g => g.originUrl).filter(Boolean))]
   const otherDocuments = [...new Set(report.groups.flatMap(g => [...g.candidates, ...g.citations]))]
     .filter(url => !origins.includes(url))
-  for (const url of origins.slice(0, 3)) lines.push('- 已参与文本比对的原文候选：' + url)
-  for (const url of otherDocuments.slice(0, 3)) lines.push('- 待回查的材料：' + url)
+  for (const url of origins.slice(0, 3)) lines.push('- 已参与文本比对的原文候选：' + safeText(url))
+  for (const url of otherDocuments.slice(0, 3)) lines.push('- 待回查的材料：' + safeText(url))
   const available = typeof report.available === 'number' ? report.available : report.checked
   if (available > report.checked) lines.push('检索共 ' + available + ' 条，本次抽查 ' + report.checked + ' 条。')
   lines.push('本报告检查来源之间的关系。关键决策仍需核对原文及独立证据。')

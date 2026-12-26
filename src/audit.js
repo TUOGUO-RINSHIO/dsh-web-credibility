@@ -6,11 +6,13 @@
  * @module web-credibility/audit
  */
 
+import { keyOf, traceLinks, locateClaim, renderLedger } from './evidence.js'
 import {
   MIN_SNIPPET_TOKENS,
   SNIPPET_GROUP_THRESHOLD,
   auditEntries,
   extractLinks,
+  labelledLinks,
   hostOf,
   htmlToText,
   overlapRatio,
@@ -21,6 +23,7 @@ import {
 
 /** Largest body a single fetch may contribute to similarity, in characters. */
 const TEXT_SLICE = 6000
+const CLAIM_SLICE = 24000
 
 /**
  * Whether a source record is usable.
@@ -31,12 +34,7 @@ function usableSource(source) {
   if (typeof source !== 'object' || source === null || Array.isArray(source)) return false
   const { url } = source
   if (typeof url !== 'string' || url.trim() === '') return false
-  try {
-    const { protocol } = new URL(url)
-    return protocol === 'http:' || protocol === 'https:'
-  } catch {
-    return false
-  }
+  return Boolean(keyOf(url.trim()))
 }
 
 /**
@@ -68,7 +66,7 @@ function excerptGroup(sources, size) {
   const keys = sources.map(source => siteKey(hostOf(source.url)))
   const tokens = sources.map((source) => {
     const excerpt = excerptOf(source)
-    return excerpt === '' ? undefined : textTokens(excerpt)
+    return excerpt === '' ? undefined : textTokens(excerpt.slice(0,1000))
   })
   const neighbours = sources.map(() => [])
   for (let left = 0; left < sources.length; left++) {
@@ -113,11 +111,12 @@ export function pickSources(sources, limit) {
   if (!Array.isArray(sources)) return []
   const usable = []
   const seen = new Set()
-  for (const source of sources) {
+  for (const source of sources.slice(0, 80)) {
     if (!usableSource(source)) continue
     const url = String(source.url).trim()
-    if (seen.has(url)) continue
-    seen.add(url)
+    const key = keyOf(url)
+    if (seen.has(key)) continue
+    seen.add(key)
     usable.push(source)
   }
   const picked = []
@@ -224,10 +223,16 @@ async function fetchOne(ctx, source, options, signal, deadline) {
     if (status < 200 || status >= 300) return { ok: false, reason: `HTTP ${status}` }
     const body = result?.body ?? {}
     const raw = typeof body.content === 'string' ? body.content : ''
-    const { content, looksMarkup } = normalizeBody(raw, body.kind)
+    if (['binary', 'image', 'audio', 'video'].includes(body.kind) || raw.startsWith('%PDF-'))
+      return { ok: false, reason: '不支持此正文格式' }
+    const rawLimit = 1_000_000
+    if (raw.length > rawLimit && /^[\s]*[{"\[]/u.test(raw)) return {ok:false,reason:'封装文档超过解析上限'}
+    const { content, looksMarkup } = normalizeBody(raw.slice(0,rawLimit), body.kind)
     const text = looksMarkup ? htmlToText(content) : content.replace(/\s+/gu, ' ').trim()
-    if (text.length < 80) return { ok: false, reason: '页面没有可用正文' }
-    return { ok: true, text: text.slice(0, TEXT_SLICE), links: looksMarkup ? extractLinks(content, source.url) : [] }
+    if (text.length < 2000 && /^(?:just a moment|verify (?:you are|that you are) human|attention required!|checking your browser|请完成安全验证|正在验证您是否是真人)/iu.test(text))
+      return { ok: false, reason: '返回的是访问验证页，不是文章正文' }
+    if (text.length < 32) return { ok: false, reason: '正文过短，无法核对' }
+    return { ok: true, text: text.slice(0, TEXT_SLICE), claimText: text.slice(0, CLAIM_SLICE), claimTruncated: raw.length > rawLimit || text.length > CLAIM_SLICE, labelled: looksMarkup ? labelledLinks(content,source.url) : [], links: looksMarkup ? extractLinks(content, source.url) : [] }
   } catch {
     return pageSignal.aborted ? abortOutcome() : { ok: false, reason: '抓取失败' }
   } finally {
@@ -260,8 +265,11 @@ async function buildEntries(ctx, sources, options, signal) {
       publishedAt: typeof source.publishedAt === 'string' ? source.publishedAt : undefined,
       text,
       tokens: textTokens(text),
+      claimText: page.ok ? page.claimText : undefined,
+      claimTruncated: page.ok && page.claimTruncated,
       fetched: page.ok,
       failure: page.ok ? undefined : page.reason,
+      labelled: page.ok ? page.labelled : [],
       links: page.ok && Array.isArray(page.links) ? page.links : [],
     }
   })
@@ -283,7 +291,9 @@ export async function auditSources(ctx, sources, options, signal, view = {}) {
   const entries = await buildEntries(ctx, picked, options, signal)
   const report = auditEntries(entries, options)
   report.available = typeof view.available === 'number' ? view.available : sources.length
-  return { report, markdown: renderReport(report, view.heading) }
+  report.trails = traceLinks(entries)
+  if (view.claim) report.claimEvidence = locateClaim(view.claim, entries)
+  return { report, markdown: renderReport(report, view.heading) + '\n' + renderLedger(report) }
 }
 
 /**
@@ -298,6 +308,9 @@ export function reportValue(report, markdown) {
     grade: report.grade,
     checked: report.checked,
     fetched: report.fetched,
+    gradeScope: 'source-traceability',
+    sharedTrails: report.trails ?? [],
+    ...(report.claimEvidence ? { claimEvidence: report.claimEvidence } : {}),
     report: markdown,
     sources: report.pages.map(page => ({
       url: page.url,
